@@ -1,0 +1,7 @@
+*.bin
+build*/
+sdkconfig
+sdkconfig.old
+*.token
+sdkconfig.sdk_token
+nvsfactory*

@@ -1,0 +1,19 @@
+diff --git a/esp32/components/muse/Kconfig b/esp32/components/muse/Kconfig
+--- a/esp32/components/muse/Kconfig
++++ b/esp32/components/muse/Kconfig
+@@ -1175,7 +1175,7 @@
+     config MUSE_WIFI_PORTAL
+         bool "Set up Wi-Fi with a phone"
+-        depends on MUSE_BOARD_WAVESHARE_S3_18 || MUSE_BOARD_WAVESHARE_S3_175 || MUSE_BOARD_WAVESHARE_S3_175C
++        depends on MUSE_BOARD_WAVESHARE_S3_18 || MUSE_BOARD_WAVESHARE_S3_175 || MUSE_BOARD_WAVESHARE_S3_175C || MUSE_BOARD_SENSECAP_WATCHER
+         depends on !MUSE_GADGET_BLE_STANDALONE
+         depends on ESP_WIFI_SOFTAP_SUPPORT && LWIP_DHCPS && SPIRAM
+         select LV_USE_QRCODE
+         default n
+diff --git a/esp32/devices/sdkconfig.muse-sensecap-watcher-wifi-portal b/esp32/devices/sdkconfig.muse-sensecap-watcher-wifi-portal
+new file mode 100644
+--- /dev/null
++++ b/esp32/devices/sdkconfig.muse-sensecap-watcher-wifi-portal
+@@ -0,0 +1,2 @@
++# Optional phone setup for muse-sensecap-watcher.
++CONFIG_MUSE_WIFI_PORTAL=y

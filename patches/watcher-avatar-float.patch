@@ -1,0 +1,47 @@
+--- a/esp32/components/muse/muse_ui.c
++++ b/esp32/components/muse/muse_ui.c
+@@ -794,6 +794,20 @@
+     lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, up);   /* the avatar is the face: no Pixel Muse */
+ }
+ 
++
++/* The avatar face floats: a bob with a breathing scale, so a still
++ * picture reads as alive on the standby screen. The scale stays well
++ * above 100% (272..284 of 256) so the bob never uncovers an edge. */
++static void face_bg_bob(void *obj, int32_t v)
++{
++    lv_obj_set_style_translate_y(obj, v * 10 / 100, 0);
++}
++
++static void face_bg_breathe(void *obj, int32_t v)
++{
++    lv_image_set_scale(obj, 278 + v * 6 / 100);
++}
++
+ static float s_level;
+ static int s_shown_state = -1;
+ static const char *s_shown_name;
+@@ -2896,6 +2910,23 @@
+     lv_obj_remove_flag(s_face_bg, LV_OBJ_FLAG_CLICKABLE);
+     lv_obj_add_flag(s_face_bg, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_align(s_face_bg, LV_ALIGN_CENTER, 0, 0);
++    lv_image_set_pivot(s_face_bg, s_w / 2, s_h / 2);
++    {
++        lv_anim_t a;
++        lv_anim_init(&a);
++        lv_anim_set_var(&a, s_face_bg);
++        lv_anim_set_exec_cb(&a, face_bg_bob);
++        lv_anim_set_values(&a, -100, 100);
++        lv_anim_set_duration(&a, 2200);
++        lv_anim_set_playback_duration(&a, 2200);
++        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
++        lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
++        lv_anim_start(&a);
++        lv_anim_set_exec_cb(&a, face_bg_breathe);
++        lv_anim_set_duration(&a, 1600);
++        lv_anim_set_playback_duration(&a, 1600);
++        lv_anim_start(&a);
++    }
+ 
+     /* The character. */
+     muse_image_init();
