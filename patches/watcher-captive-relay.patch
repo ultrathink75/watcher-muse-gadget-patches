@@ -1,0 +1,680 @@
+diff --git a/esp32/components/muse/Kconfig b/esp32/components/muse/Kconfig
+index e196436..86440e6 100644
+--- a/esp32/components/muse/Kconfig
++++ b/esp32/components/muse/Kconfig
+@@ -1189,6 +1189,20 @@ endif
+             the phone. Confirm the network on the gadget before joining.
+             The hotspot closes on submission, exit or after three minutes.
+ 
++    config MUSE_CAPTIVE_RELAY
++        bool "Shop Wi-Fi sign-in relay"
++        depends on MUSE_WIFI_PORTAL && LWIP_IP_FORWARD && LWIP_IPV4_NAPT
++        default n
++        help
++            For shop Wi-Fi that asks for a sign-in on a web page (a consent
++            tap, an email address, an SMS or shop-issued code, an SNS
++            login): the gadget stays joined to the shop network, raises its
++            own hotspot beside it (APSTA) and relays the phone's traffic
++            through NAPT, so the sign-in the person completes on the phone
++            authorizes the gadget's own MAC address. Started by hand from
++            Wi-Fi settings; the hotspot closes once the internet answers,
++            on exit, or after a long timeout that phone activity extends.
++
+     config MUSE_VIDEO
+         bool "Video streaming from a phone to the display"
+         depends on MUSE_ENABLED && SPIRAM && (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32S31) && !MUSE_UI_FREEINK
+diff --git a/esp32/components/muse/muse_settings_ui.c b/esp32/components/muse/muse_settings_ui.c
+index 7bbe903..cf5061a 100644
+--- a/esp32/components/muse/muse_settings_ui.c
++++ b/esp32/components/muse/muse_settings_ui.c
+@@ -1428,6 +1428,8 @@ static const char *phone_message(muse_portal_state_t state)
+     case PORTAL_CANCELLED: return "Setup cancelled.";
+     case PORTAL_BUSY: return "Turn on Wi-Fi and finish any calls or scans before trying again.";
+     case PORTAL_STORAGE: return "Could not save the network.";
++    case PORTAL_ONLINE: return "This network already reaches the internet.\nNo sign-in needed.";
++    case PORTAL_CAPTIVE_DONE: return "Signed in.\nYour phone can leave this hotspot.";
+     default: return "Could not start setup. Go back and try again.";
+     }
+ }
+@@ -1534,7 +1536,16 @@ static void tick_phone(void)
+             snprintf(text, sizeof(text), "%s\nPassword: %s", v.ssid, v.key);
+             note(s_phone_list, text);
+             network_proxy_wipe(text, sizeof(text));
+-            note(s_phone_list, "No page? Open http://192.168.4.1\nBack to cancel");
++            if (v.captive) {
++                char shop[176];
++                snprintf(shop, sizeof(shop),
++                         "Join with your phone, then sign in to %s on the page that opens.\n"
++                         "Consent, email, code or SNS login all work.\nBack to cancel",
++                         v.shop_ssid[0] ? v.shop_ssid : "the shop Wi-Fi");
++                note(s_phone_list, shop);
++            } else {
++                note(s_phone_list, "No page? Open http://192.168.4.1\nBack to cancel");
++            }
+         } else if (v.state == PORTAL_CONFIRM) {
+             note(s_phone_list, "Join this Wi-Fi network?");
+             note(s_phone_list, v.ssid);
+@@ -1565,7 +1576,8 @@ static void tick_phone(void)
+         s_phone_left = v.remaining;
+         char timer[56];
+         snprintf(timer, sizeof(timer), "%s  %u:%02u",
+-                 v.state == PORTAL_CONFIRM ? "Confirm within" : "Join with your phone",
++                 v.state == PORTAL_CONFIRM ? "Confirm within"
++                 : v.captive ? "Sign in within" : "Join with your phone",
+                  v.remaining / 60, v.remaining % 60);
+         lv_label_set_text(s_phone_timer, timer);
+     }
+@@ -1589,6 +1601,28 @@ static void on_phone_portal(lv_event_t *e)
+     }
+     tick_phone();
+ }
++#if CONFIG_MUSE_CAPTIVE_RELAY
++static void on_captive_portal(lv_event_t *e)
++{
++    (void)e;
++    s_portal = page(s_tile, "Shop Wi-Fi sign-in", true, &s_phone_list);
++    lv_obj_set_style_pad_row(s_phone_list, 6, 0);
++    s_phone_state = PORTAL_IDLE;
++    s_phone_timer = NULL;
++    muse_ui_settings_prompt_ask(NULL);
++    s_phone_on_show = s_phone_asked = s_join_down = false;
++    show(s_portal);
++    s_phone_started = muse_settings_wifi_on() && muse_portal_start_captive();
++    if (!s_phone_started) {
++        note(s_phone_list, muse_settings_wifi_on()
++             ? "Join the shop Wi-Fi first, finish any calls, then try again."
++             : "Turn on Wi-Fi first.");
++        return;
++    }
++    note(s_phone_list, "Checking this network for a sign-in page...");
++    tick_phone();
++}
++#endif
+ #endif
+ 
+ static void on_wifi_sw(lv_event_t *e)
+@@ -1874,6 +1908,10 @@ static void build_wifi_page(lv_obj_t *tile)
+ #if CONFIG_MUSE_WIFI_PORTAL
+     button(list, "Set up with phone", COLOR_ACCENT, on_phone_portal, NULL);
+     note(list, "Pauses Muse for up to 3 minutes.");
++#if CONFIG_MUSE_CAPTIVE_RELAY
++    button(list, "Shop Wi-Fi sign-in", COLOR_ACCENT, on_captive_portal, NULL);
++    note(list, "For shop Wi-Fi with a sign-in page: join it first, then sign in from your phone through this gadget.");
++#endif
+ #endif
+ 
+     s_wifi_saved = column(list);
+diff --git a/esp32/components/muse/muse_wakeword_glue.c b/esp32/components/muse/muse_wakeword_glue.c
+index f257c53..2fba522 100644
+--- a/esp32/components/muse/muse_wakeword_glue.c
++++ b/esp32/components/muse/muse_wakeword_glue.c
+@@ -98,10 +98,12 @@ static uint32_t s_arm_gen;           /* wake task only: s_disables when the wake
+ static uint32_t s_listen_gen;
+ static volatile bool s_playback;     /* desired: own-voice playback active */
+ static volatile bool s_ptt_turn;     /* desired: physical PTT turn recording */
++static volatile bool s_suspended;    /* desired: temporarily suspended (captive relay) */
+ static atomic_bool s_pending_down, s_pending_up;   /* physical, from muse_voice */
+ static volatile bool s_applied_enabled;   /* wake task applies; taps/status read */
+ static bool s_applied_playback;           /* wake task only */
+ static bool s_applied_ptt_turn;           /* wake task only */
++static bool s_applied_suspended;          /* wake task only */
+ static muse_wakeword_stats_t s_stats_snap;   /* wake task writes, status reads */
+ static int s_state_snap;
+ static volatile bool s_runner_ok = true;   /* wake task writes: the runner can detect */
+@@ -207,6 +209,14 @@ void muse_wakeword_set_playback(bool on)
+     s_playback = on;   /* applied by the wake task */
+ }
+ 
++void muse_wakeword_suspend(bool on)
++{
++    if (!s_started) {
++        return;
++    }
++    s_suspended = on;   /* applied by the wake task; opt-in untouched */
++}
++
+ void muse_wakeword_set_enabled(bool on)
+ {
+     if (!s_started) {
+@@ -388,7 +398,7 @@ static void apply_requests(void)
+     }
+     if (s_playback != s_applied_playback) {
+         s_applied_playback = s_playback;
+-        ww_runner_set_suppressed(s_runner, s_applied_playback || s_applied_ptt_turn);
++        ww_runner_set_suppressed(s_runner, s_applied_playback || s_applied_ptt_turn || s_applied_suspended);
+         muse_ww_ring_clear(&s_pre);   /* Muse's own output is never pre-roll */
+         if (!s_applied_playback) {
+             ww_runner_reset(s_runner);   /* no stale model state across turns */
+@@ -397,12 +407,20 @@ static void apply_requests(void)
+     if (s_ptt_turn != s_applied_ptt_turn) {
+         bool turned_off = s_applied_ptt_turn && !s_ptt_turn;
+         s_applied_ptt_turn = s_ptt_turn;
+-        ww_runner_set_suppressed(s_runner, s_applied_playback || s_applied_ptt_turn);
++        ww_runner_set_suppressed(s_runner, s_applied_playback || s_applied_ptt_turn || s_applied_suspended);
+         if (turned_off) {
+             muse_ww_ring_clear(&s_pre);
+             ww_runner_reset(s_runner);
+         }
+     }
++    if (s_suspended != s_applied_suspended) {
++        s_applied_suspended = s_suspended;
++        ww_runner_set_suppressed(s_runner, s_applied_playback || s_applied_ptt_turn || s_applied_suspended);
++        muse_ww_ring_clear(&s_pre);
++        if (!s_applied_suspended) {
++            ww_runner_reset(s_runner);
++        }
++    }
+ }
+ 
+ static void snapshot_status(void)
+diff --git a/esp32/components/muse/muse_wakeword_glue.h b/esp32/components/muse/muse_wakeword_glue.h
+index 7392e47..482ea90 100644
+--- a/esp32/components/muse/muse_wakeword_glue.h
++++ b/esp32/components/muse/muse_wakeword_glue.h
+@@ -81,6 +81,11 @@ bool muse_wakeword_listening(void);
+  * pre-roll is cleared, so Muse never triggers on its own voice. */
+ void muse_wakeword_set_playback(bool on);
+ 
++/* Temporary suspension without touching the persisted opt-in (the captive
++ * sign-in relay holds this while its APSTA hotspot is up). Wakes are
++ * discarded while suspended, like playback. */
++void muse_wakeword_suspend(bool on);
++
+ /* A physical push-to-talk turn is recording: the runner is paused
+  * so the speech being recorded cannot wake a second turn.
+  * Ending it clears pre-roll and resets the runner, like
+@@ -125,6 +130,7 @@ static inline bool muse_wakeword_enabled(void) { return false; }
+ static inline bool muse_wakeword_turn_wanted(uint32_t disables) { (void)disables; return false; }
+ static inline bool muse_wakeword_listening(void) { return false; }
+ static inline void muse_wakeword_set_playback(bool on) { (void)on; }
++static inline void muse_wakeword_suspend(bool on) { (void)on; }
+ static inline void muse_wakeword_set_ptt_turn(bool active) { (void)active; }
+ static inline void muse_wakeword_turn_ended(void) {}
+ static inline const char *muse_wakeword_runner_kind(void) { return "off"; }
+diff --git a/esp32/components/muse/muse_wifi_portal.h b/esp32/components/muse/muse_wifi_portal.h
+index d0aebfd..b7ef6ff 100644
+--- a/esp32/components/muse/muse_wifi_portal.h
++++ b/esp32/components/muse/muse_wifi_portal.h
+@@ -9,7 +9,10 @@
+ typedef enum {
+     PORTAL_IDLE, PORTAL_REQUEST, PORTAL_SCAN, PORTAL_READY, PORTAL_CONFIRM, PORTAL_JOIN,
+     PORTAL_SAVED, PORTAL_FAILED, PORTAL_CANCELLED, PORTAL_EXPIRED, PORTAL_BUSY,
+-    PORTAL_UNAVAILABLE, PORTAL_STORAGE
++    PORTAL_UNAVAILABLE, PORTAL_STORAGE,
++    // Captive sign-in relay results (CONFIG_MUSE_CAPTIVE_RELAY): the shop
++    // network already reaches the internet, or the relayed sign-in opened it.
++    PORTAL_ONLINE, PORTAL_CAPTIVE_DONE
+ } muse_portal_state_t;
+ typedef struct {
+     muse_portal_state_t state;
+@@ -17,11 +20,19 @@ typedef struct {
+     char ssid[33], key[17];
+     bool has_password;
+     uint32_t proposal;   // PORTAL_CONFIRM: the phone's proposal asking now, counted (never 0)
++    bool captive;        // this session is the shop sign-in relay, not phone setup
++    char shop_ssid[33];  // captive: the shop network the gadget is joined to
+ } muse_portal_view_t;
+ 
+ // Display only. The temporary AP key must not enter logs or the console.
+ void muse_portal_view(muse_portal_view_t *view);
+ bool muse_portal_start(void);
++#if CONFIG_MUSE_CAPTIVE_RELAY
++// Start the shop sign-in relay for the network the gadget is already joined
++// to. Only the UI can request it; the keeper probes for a sign-in page and,
++// finding one, raises the relay hotspot beside the shop connection.
++bool muse_portal_start_captive(void);
++#endif
+ // The gadget's approval, as for a pairing or an update confirm (muse_ui.c): the UI reports the proposal on show as of
+ // showing seq once a frame that shows its Join is on the panel (muse_link_showing_add), or seq 0 while something
+ // covers it. A tap on Join approves the proposal only if it's the one asking, within its minute, not cancelled, a
+diff --git a/esp32/main/captive_logic.h b/esp32/main/captive_logic.h
+new file mode 100644
+index 0000000..a913fea
+--- /dev/null
++++ b/esp32/main/captive_logic.h
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <stdbool.h>
++#include <stddef.h>
++#include <string.h>
++
++// Captive-portal probe classification, kept pure for host tests.
++//
++// The probe is an HTTP GET of a URL that answers 204 with no body when the
++// internet is reachable (generate_204 style). A shop portal intercepting the
++// request answers with a redirect to its sign-in page or with the page
++// itself (200), whatever the sign-in asks for: a consent tap, an email
++// address, an SMS or shop-issued code, or an SNS login. Anything else
++// (timeout, DNS failure, a server error) proves neither state.
++typedef enum {
++    CAPTIVE_PROBE_ONLINE,   // the probe URL answered as itself: internet works
++    CAPTIVE_PROBE_PORTAL,   // something else answered: a sign-in page is in the way
++    CAPTIVE_PROBE_UNKNOWN,  // no usable answer
++} captive_probe_t;
++
++// status: the HTTP status code, or 0 when no response arrived.
++// location: the Location header value, or NULL/"" when absent.
++// body_has_marker: the body contains the probe's expected marker (only for
++// probes that expect one; the 204 probe expects an empty body instead).
++static inline captive_probe_t captive_classify(int status, const char *location,
++                                               bool body_has_marker, size_t body_len)
++{
++    if (status == 204) return CAPTIVE_PROBE_ONLINE;
++    if (status == 200) return body_has_marker ? CAPTIVE_PROBE_ONLINE : CAPTIVE_PROBE_PORTAL;
++    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
++        // A redirect to the same probe path over HTTPS is the real server
++        // upgrading the request, not a portal. Portals redirect elsewhere.
++        if (location && strstr(location, "generate_204")) return CAPTIVE_PROBE_ONLINE;
++        return CAPTIVE_PROBE_PORTAL;
++    }
++    (void)body_len;
++    return CAPTIVE_PROBE_UNKNOWN;
++}
++
++// How long one sign-in relay session may run before it gives up, and how the
++// deadline extends while the phone is still working through a form (email
++// registration and SMS codes take minutes; the phone may also need to leave
++// the relay AP to receive the SMS, then come back).
++#define CAPTIVE_RELAY_INITIAL_S 600
++#define CAPTIVE_RELAY_EXTEND_S 300
++#define CAPTIVE_RELAY_MAX_S 1800
++
++// The next deadline (seconds from session start) given the current one and
++// whether the phone showed activity (associated, or traffic seen) since the
++// last check. Activity extends the session up to the cap; silence does not.
++static inline int captive_next_deadline_s(int deadline_s, bool phone_active)
++{
++    if (!phone_active) return deadline_s;
++    int extended = deadline_s + CAPTIVE_RELAY_EXTEND_S;
++    return extended > CAPTIVE_RELAY_MAX_S ? CAPTIVE_RELAY_MAX_S : extended;
++}
+diff --git a/esp32/main/wifi_portal.c b/esp32/main/wifi_portal.c
+index 2778f06..4ee6e78 100644
+--- a/esp32/main/wifi_portal.c
++++ b/esp32/main/wifi_portal.c
+@@ -19,12 +19,27 @@
+ #include "mbedtls/platform_util.h"
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
++#if CONFIG_MUSE_CAPTIVE_RELAY
++#include "captive_logic.h"
++#include "muse_wakeword_glue.h"
++#include "esp_log.h"
++#include "esp_netif.h"
++#include "esp_netif_net_stack.h"
++#include "lwip/lwip_napt.h"
++#include "lwip/netdb.h"
++#include "lwip/sockets.h"
++#include "lwip/tcpip.h"
++#endif
+ 
+ extern const char setup_page[] asm("_binary_wifi_portal_html_start");
+ static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+ static muse_portal_view_t view;
+ static int64_t expires;
+ static bool cancelled;
++#if CONFIG_MUSE_CAPTIVE_RELAY
++static bool captive_mode;   // the pending session is the shop sign-in relay
++#endif
+ static uint32_t proposals;   // the phone's proposals, counted: view.proposal is the one asking
+ static uint32_t shown_seq;   // the showing view.proposal came on show as of (muse_portal_shown); 0: not on show
+ 
+@@ -40,12 +55,19 @@ static bool active_locked(void) {
+     return view.state >= PORTAL_REQUEST && view.state <= PORTAL_JOIN;
+ }
+ 
+-bool muse_portal_start(void) {
++static bool start_session(bool captive) {
+     portENTER_CRITICAL(&lock);
+     bool ok = !active_locked();
+     if (ok) {
+         cancelled = false;
++#if CONFIG_MUSE_CAPTIVE_RELAY
++        captive_mode = captive;
++#else
++        (void)captive;
++#endif
++        memset(&view, 0, sizeof(view));
+         view.state = PORTAL_REQUEST;
++        view.captive = captive;
+     }
+     portEXIT_CRITICAL(&lock);
+     if (ok) {
+@@ -55,6 +77,16 @@ bool muse_portal_start(void) {
+     return ok;
+ }
+ 
++bool muse_portal_start(void) {
++    return start_session(false);
++}
++
++#if CONFIG_MUSE_CAPTIVE_RELAY
++bool muse_portal_start_captive(void) {
++    return start_session(true);
++}
++#endif
++
+ void muse_portal_cancel(void) {
+     portENTER_CRITICAL(&lock);
+     if (active_locked()) cancelled = true;
+@@ -95,8 +127,13 @@ void muse_portal_view(muse_portal_view_t *out) {
+ 
+ static void publish(muse_portal_state_t state) {
+     portENTER_CRITICAL(&lock);
++    bool captive = view.captive;
++    char shop[sizeof(view.shop_ssid)];
++    memcpy(shop, view.shop_ssid, sizeof(shop));
+     memset(&view, 0, sizeof(view));
+     view.state = state;
++    view.captive = captive;
++    memcpy(view.shop_ssid, shop, sizeof(shop));
+     shown_seq = 0;
+     portEXIT_CRITICAL(&lock);
+ }
+@@ -265,11 +302,260 @@ static muse_portal_state_t hotspot(session_t *s) {
+     return result;
+ }
+ 
++#if CONFIG_MUSE_CAPTIVE_RELAY
++// Shop Wi-Fi sign-in relay. The gadget is already joined to the shop network;
++// a portal there intercepts plain HTTP until the person signs in (consent,
++// email, SMS/shop code, SNS login). Raising a relay hotspot beside the shop
++// connection (APSTA) and NAPT-ing the phone's traffic out through it makes
++// the shop see only the gadget's MAC address, so the sign-in the person
++// completes on the phone authorizes the gadget itself. The phone gets the
++// shop's own DNS by DHCP, so its captive-portal detection opens the real
++// sign-in page; nothing here answers DNS or HTTP for the shop.
++#define CAPTIVE_TAG "captive_relay"
++#define CAPTIVE_PROBE_HOST "connectivitycheck.gstatic.com"
++#define CAPTIVE_PROBE_PATH "/generate_204"
++
++// One probe: a plain-HTTP GET of a URL that answers 204 when the internet
++// works. Classification is captive_logic.h (host-tested).
++static captive_probe_t captive_probe(void) {
++    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
++    struct addrinfo *res = NULL;
++    if (getaddrinfo(CAPTIVE_PROBE_HOST, "80", &hints, &res) != 0 || !res) {
++        if (res) freeaddrinfo(res);
++        return CAPTIVE_PROBE_UNKNOWN;
++    }
++    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
++    captive_probe_t result = CAPTIVE_PROBE_UNKNOWN;
++    if (fd >= 0) {
++        struct timeval tv = { .tv_sec = 4, .tv_usec = 0 };
++        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++        if (connect(fd, res->ai_addr, res->ai_addrlen) == 0) {
++            const char *req = "GET " CAPTIVE_PROBE_PATH " HTTP/1.1\r\n"
++                              "Host: " CAPTIVE_PROBE_HOST "\r\n"
++                              "Connection: close\r\n\r\n";
++            if (send(fd, req, strlen(req), 0) == (int)strlen(req)) {
++                char buf[1024];
++                int n = recv(fd, buf, sizeof(buf) - 1, 0);
++                if (n > 0) {
++                    buf[n] = '\0';
++                    int status = 0;
++                    sscanf(buf, "HTTP/%*d.%*d %d", &status);
++                    char location[256] = "";
++                    const char *loc = NULL;
++                    for (const char *q = buf; *q; q++) {
++                        if (!strncasecmp(q, "\r\nLocation:", 11)) { loc = q; break; }
++                    }
++                    if (loc) {
++                        loc += strlen("\r\nLocation:");
++                        while (*loc == ' ') loc++;
++                        const char *eol = strstr(loc, "\r\n");
++                        size_t len = eol ? (size_t)(eol - loc) : strlen(loc);
++                        if (len >= sizeof(location)) len = sizeof(location) - 1;
++                        memcpy(location, loc, len);
++                        location[len] = '\0';
++                    }
++                    result = captive_classify(status, location, false, 0);
++                }
++            }
++        }
++        close(fd);
++    }
++    freeaddrinfo(res);
++    return result;
++}
++
++static bool captive_prepare_ap(wifi_config_t *config, uint8_t channel) {
++    static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
++    char random[6 + 16];
++    if (!secure_random(random, sizeof(random))) return false;
++    for (size_t i = 0; i < sizeof(random); ++i) random[i] = alphabet[random[i] & 31];
++    wifi_ap_config_t *ap = &config->ap;
++    memset(config, 0, sizeof(*config));
++    memcpy(ap->ssid, "Muse-", 5);
++    memcpy(ap->ssid + 5, random, 6);
++    ap->ssid_len = 11;
++    memcpy(ap->password, random + 6, 16);
++    mbedtls_platform_zeroize(random, sizeof(random));
++    ap->channel = channel;   // one radio: the AP shares the shop channel
++    ap->max_connection = 1;
++    ap->authmode = WIFI_AUTH_WPA2_PSK;
++    ap->pairwise_cipher = WIFI_CIPHER_TYPE_CCMP;
++    return true;
++}
++
++static void captive_publish_ready(const wifi_config_t *config, const char *shop_ssid,
++                                  int64_t end_us) {
++    portENTER_CRITICAL(&lock);
++    memset(&view, 0, sizeof(view));
++    view.state = PORTAL_READY;
++    view.captive = true;
++    memcpy(view.ssid, config->ap.ssid, 11);
++    memcpy(view.key, config->ap.password, 16);
++    strlcpy(view.shop_ssid, shop_ssid, sizeof(view.shop_ssid));
++    expires = end_us;
++    portEXIT_CRITICAL(&lock);
++}
++
++// Runs on the Wi-Fi keeper with the setup gate held. The shop connection is
++// kept throughout; only the relay AP comes and goes.
++static muse_portal_state_t captive_relay_run(void) {
++    char shop_ssid[33] = "";
++    uint8_t channel = 0;
++    if (!wifi_mgr_is_connected() || !wifi_mgr_connected_ssid(shop_ssid, sizeof(shop_ssid)) ||
++        !wifi_mgr_get_connected_channel(&channel) || !channel) {
++        return PORTAL_BUSY;   // join the shop network first
++    }
++    portENTER_CRITICAL(&lock);
++    strlcpy(view.shop_ssid, shop_ssid, sizeof(view.shop_ssid));
++    portEXIT_CRITICAL(&lock);
++
++    if (captive_probe() == CAPTIVE_PROBE_ONLINE) return PORTAL_ONLINE;
++    if (muse_portal_cancelled()) return PORTAL_CANCELLED;
++
++    // The shop's DNS, handed to the phone by DHCP so its own portal
++    // detection opens the shop's sign-in page.
++    esp_netif_dns_info_t dns = {};
++    esp_netif_t *sta = wifi_mgr_get_netif();
++    bool have_dns = sta && esp_netif_get_dns_info(sta, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK &&
++                    dns.ip.u_addr.ip4.addr != 0;
++
++    wifi_config_t config;
++    if (!captive_prepare_ap(&config, channel)) return PORTAL_UNAVAILABLE;
++
++    esp_netif_config_t cfg = ESP_NETIF_DEFAULT_WIFI_AP();
++    esp_netif_t *ap = esp_netif_new(&cfg);
++    if (!ap) return PORTAL_UNAVAILABLE;
++    muse_portal_state_t result = PORTAL_UNAVAILABLE;
++    muse_wakeword_suspend(true);   // memory for APSTA+NAPT; opt-in untouched
++    muse_wifi_keep_awake(true);
++
++    bool ap_up = false;
++    // The default AP subnet is 192.168.4.0/24; if the shop network uses it
++    // too, move the relay AP aside or routing breaks.
++    esp_netif_ip_info_t sta_ip = {};
++    if (sta && esp_netif_get_ip_info(sta, &sta_ip) == ESP_OK &&
++        (sta_ip.ip.addr & 0x00FFFFFF) == 0x0004A8C0) {   // 192.168.4.x
++        esp_netif_ip_info_t ap_ip = {};
++        IP4_ADDR(&ap_ip.ip, 192, 168, 7, 1);
++        IP4_ADDR(&ap_ip.gw, 192, 168, 7, 1);
++        IP4_ADDR(&ap_ip.netmask, 255, 255, 255, 0);
++        esp_netif_dhcps_stop(ap);
++        esp_netif_set_ip_info(ap, &ap_ip);
++        esp_netif_dhcps_start(ap);
++    }
++    if (esp_netif_attach_wifi_ap(ap) == ESP_OK &&
++        esp_wifi_set_default_wifi_ap_handlers() == ESP_OK &&
++        esp_wifi_set_mode(WIFI_MODE_APSTA) == ESP_OK &&
++        esp_wifi_set_config(WIFI_IF_AP, &config) == ESP_OK) {
++        // DHCP hands out the shop DNS, not the gadget.
++        if (have_dns) {
++            esp_netif_dhcps_stop(ap);
++            esp_netif_dhcps_option(ap, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
++                                   &dns.ip.u_addr.ip4, sizeof(dns.ip.u_addr.ip4));
++            esp_netif_dhcps_start(ap);
++        }
++        for (int i = 0; i < 40 && !ap_up; i++) {
++            esp_netif_dhcp_status_t status;
++            ap_up = esp_netif_is_netif_up(ap) &&
++                    esp_netif_dhcps_get_status(ap, &status) == ESP_OK &&
++                    status == ESP_NETIF_DHCP_STARTED;
++            if (!ap_up) vTaskDelay(pdMS_TO_TICKS(50));
++        }
++    }
++    if (ap_up) {
++        struct netif *lwip_ap = esp_netif_get_netif_impl(ap);
++        LOCK_TCPIP_CORE();
++        int napt = lwip_ap ? ip_napt_enable_netif(lwip_ap, 1) : 0;
++        UNLOCK_TCPIP_CORE();
++        if (napt == 1) {
++            ESP_LOGI(CAPTIVE_TAG, "relay up for %s (channel %u)", shop_ssid, channel);
++            int64_t start = esp_timer_get_time();
++            int deadline_s = CAPTIVE_RELAY_INITIAL_S;
++            int64_t end = start + (int64_t)deadline_s * 1000000LL;
++            captive_publish_ready(&config, shop_ssid, end);
++            int online_streak = 0;
++            int64_t next_probe = start + 5 * 1000000LL;
++            int64_t next_poke = 0;
++            result = PORTAL_EXPIRED;
++            while (!muse_portal_cancelled()) {
++                int64_t now = esp_timer_get_time();
++                if (now >= end) break;
++                if (now >= next_poke) {
++                    muse_state_poke();
++                    next_poke = now + 1000000;
++                }
++                if (!wifi_mgr_is_connected()) {   // shop connection lost
++                    result = PORTAL_FAILED;
++                    break;
++                }
++                if (now >= next_probe) {
++                    next_probe = now + 5 * 1000000LL;
++                    if (captive_probe() == CAPTIVE_PROBE_ONLINE) {
++                        if (++online_streak >= 2) {
++                            result = PORTAL_CAPTIVE_DONE;
++                            break;
++                        }
++                    } else {
++                        online_streak = 0;
++                    }
++                    // The phone still working through a form (email, SMS
++                    // code) extends the session, up to the cap.
++                    wifi_sta_list_t stations;
++                    bool phone_on = esp_wifi_ap_get_sta_list(&stations) == ESP_OK &&
++                                    stations.num > 0;
++                    int extended = captive_next_deadline_s(deadline_s, phone_on);
++                    if (extended != deadline_s &&
++                        end - now < (int64_t)CAPTIVE_RELAY_EXTEND_S * 1000000LL) {
++                        deadline_s = extended;
++                        end = start + (int64_t)deadline_s * 1000000LL;
++                        portENTER_CRITICAL(&lock);
++                        expires = end;
++                        portEXIT_CRITICAL(&lock);
++                    }
++                }
++                vTaskDelay(pdMS_TO_TICKS(200));
++            }
++            if (muse_portal_cancelled() && result == PORTAL_EXPIRED) result = PORTAL_CANCELLED;
++            LOCK_TCPIP_CORE();
++            ip_napt_enable_netif(lwip_ap, 0);
++            UNLOCK_TCPIP_CORE();
++        }
++    }
++    // AP down, shop STA kept. Never leave a relay AP running on failure.
++    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK) {
++        muse_restart_failure_soon();
++        return PORTAL_UNAVAILABLE;
++    }
++    for (int i = 0; i < 50 && esp_netif_is_netif_up(ap); ++i) vTaskDelay(pdMS_TO_TICKS(20));
++    esp_netif_destroy_default_wifi(ap);
++    muse_wifi_keep_awake(false);
++    muse_wakeword_suspend(false);
++    mbedtls_platform_zeroize(&config, sizeof(config));
++    ESP_LOGI(CAPTIVE_TAG, "relay finished: %d", (int)result);
++    return result;
++}
++#endif  // CONFIG_MUSE_CAPTIVE_RELAY
++
+ muse_portal_state_t muse_portal_run(bool busy, int timeout_ms) {
+     if (busy || muse_voice_wifi_busy() || !app_setup_gate_try()) {
+         publish(PORTAL_BUSY);
+         return PORTAL_BUSY;
+     }
++#if CONFIG_MUSE_CAPTIVE_RELAY
++    bool captive;
++    portENTER_CRITICAL(&lock);
++    captive = captive_mode;
++    portEXIT_CRITICAL(&lock);
++    if (captive) {
++        // The shop connection stays up; no scan, no leaving Wi-Fi.
++        publish(PORTAL_SCAN);
++        muse_portal_state_t result = captive_relay_run();
++        app_setup_gate_give();
++        publish(result);
++        return result;
++    }
++#endif
+     publish(PORTAL_SCAN);
+     session_t *s = heap_caps_calloc(1, sizeof(*s), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+     muse_portal_state_t result = PORTAL_UNAVAILABLE;
+diff --git a/esp32/tests/captive_logic_harness.c b/esp32/tests/captive_logic_harness.c
+new file mode 100644
+index 0000000..594fba9
+--- /dev/null
++++ b/esp32/tests/captive_logic_harness.c
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: Apache-2.0
++// Host test for main/captive_logic.h. Build and run:
++//   cc -Wall -Wextra -I../main captive_logic_harness.c -o /tmp/captive_logic_harness
++//   /tmp/captive_logic_harness
++#include <assert.h>
++#include <stdio.h>
++#include "captive_logic.h"
++
++int main(void)
++{
++    // The probe URL answering as itself.
++    assert(captive_classify(204, NULL, false, 0) == CAPTIVE_PROBE_ONLINE);
++    assert(captive_classify(200, NULL, true, 12) == CAPTIVE_PROBE_ONLINE);
++    assert(captive_classify(302, "https://connectivitycheck.gstatic.com/generate_204",
++                            false, 0) == CAPTIVE_PROBE_ONLINE);
++
++    // A portal answering instead: consent page, email form, code entry and
++    // SNS login all arrive as a redirect or as a 200 page of their own.
++    assert(captive_classify(302, "https://wifi.example.jp/login", false, 0) == CAPTIVE_PROBE_PORTAL);
++    assert(captive_classify(301, "http://192.168.1.1/", false, 0) == CAPTIVE_PROBE_PORTAL);
++    assert(captive_classify(307, NULL, false, 0) == CAPTIVE_PROBE_PORTAL);
++    assert(captive_classify(200, NULL, false, 4096) == CAPTIVE_PROBE_PORTAL);
++
++    // No usable answer proves neither state.
++    assert(captive_classify(0, NULL, false, 0) == CAPTIVE_PROBE_UNKNOWN);
++    assert(captive_classify(500, NULL, false, 0) == CAPTIVE_PROBE_UNKNOWN);
++    assert(captive_classify(404, NULL, false, 0) == CAPTIVE_PROBE_UNKNOWN);
++
++    // Session deadlines: activity extends, silence does not, cap holds.
++    assert(captive_next_deadline_s(CAPTIVE_RELAY_INITIAL_S, false) == CAPTIVE_RELAY_INITIAL_S);
++    assert(captive_next_deadline_s(CAPTIVE_RELAY_INITIAL_S, true) ==
++           CAPTIVE_RELAY_INITIAL_S + CAPTIVE_RELAY_EXTEND_S);
++    assert(captive_next_deadline_s(CAPTIVE_RELAY_MAX_S - 60, true) == CAPTIVE_RELAY_MAX_S);
++    assert(captive_next_deadline_s(CAPTIVE_RELAY_MAX_S, true) == CAPTIVE_RELAY_MAX_S);
++
++    puts("captive_logic_harness: ok");
++    return 0;
++}

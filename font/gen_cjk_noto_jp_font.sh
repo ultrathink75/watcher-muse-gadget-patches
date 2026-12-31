@@ -47,7 +47,7 @@ PY
 )
 
 npx -y lv_font_conv@1.5.3 --font "$TMP/noto.otf" --size 16 --bpp 4 \
-    --format lvgl --lv-font-name muse_font_cjk_noto_16 --no-compress \
+    --format lvgl --lv-font-name muse_font_cjk_noto_16 \
     -r "$CODEPOINTS" -o "$TMP/font.c"
 
 {
